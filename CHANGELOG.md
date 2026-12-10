@@ -1,0 +1,61 @@
+# Changelog
+
+Format: najnowsza wersja na górze. Sekcje: **Dodano**, **Zmieniono**, **Usunięto**, **Naprawiono**.
+
+## [2.6.3]
+
+### Dodano
+- **Rozmowa prywatna na czerwono:** podczas rozmowy prywatnej 1:1 podświetlenie mówiącego (obwódka awatara i nick) jest czerwone (`#FF0000`), a nie zielone, dla Ciebie i rozmówcy. Na overlayu rozmowa prywatna jest widoczna tylko u rozmówców (też na czerwono), bo głos idzie wyłącznie do nich i inni użytkownicy nie dostają informacji, że ktoś mówi.
+
+### Naprawiono
+- **Kasowanie echa przebudowane (koniec trzasków):** wcześniejszy filtr rozbiegał się, gdy mówiłeś w tym samym czasie co rozmówca: wynik był wtedy kilkanaście dB głośniejszy niż mikrofon i pojawiały się trzaski co blok (ok. 93 razy na sekundę). Teraz działają dwa filtry: szybki „cień” i główny, który dostaje wagi tylko wtedy, gdy cień jest wyraźnie lepszy; rozbiegnięty cień jest cofany. W symulacji na sztucznym echu wynik prawie nigdy nie jest gorszy od mikrofonu (wcześniej 17 z 27 sekund było gorszych), a tłumienie echa po rozmowie obu stron wraca do ok. 15 dB.
+- **Radio we wspólnym mikserze audio:** radio gra teraz tym samym torem co głosy rozmówców (zamiast osobnego urządzenia wyjściowego), więc kasowanie echa widzi je w sygnale odniesienia i nie przepuszcza radia z głośników do Twojego mikrofonu. Głośność główna i wyciszenie (deafen) działają na radio tak samo jak na głosy.
+
+## [2.6.2]
+
+### Dodano
+- **Własne dźwięki powiadomień** (wbudowane w program, 14 zdarzeń):
+  - `welcome`: Ty wchodzisz na serwer,
+  - `user_joined` / `user_left`: użytkownik wchodzi na Twój kanał lub z niego wychodzi,
+  - `admin_joined` / `admin_left`: to samo dla Admina i Channel Admina,
+  - `channel_switched`, `channel_created`, `channel_moved`, `channel_deleted`: słyszy tylko osoba, która to zrobiła,
+  - `connection_lost` / `connected`: ktoś utracił połączenie lub wrócił po jego utracie (słyszą wszyscy na serwerze),
+  - `high_ping`: Twój ping przekroczył ustawiony próg (jeden sygnał na przekroczenie, najwyżej co 30 s; ponowne uzbrojenie po spadku poniżej 80% progu),
+  - `rank_assigned` / `rank_removed`: tylko osoba, której dodano lub odebrano rangę.
+- **Zastępowanie dźwięków własnymi plikami:** Ustawienia → *Folder z własnymi dźwiękami...* otwiera `sounds` obok `settings.json`. Plik `.wav` lub `.mp3` o nazwie zdarzenia (np. `welcome.wav`) zastępuje dźwięk wbudowany, bez restartu. Lista nazw jest w `README.txt` w tym folderze.
+- **Radio serwera:** admin wpisuje w Panelu administratora link do strumienia (MP3 lub AAC) albo playlisty `.m3u` / `.pls` i **wybiera kanał, na którym ma grać** (domyślnie Lobby); każdy, kto jest na tym kanale, słyszy radio. Po usunięciu kanału z radiem radio wraca do Lobby. Radio cichnie, gdy ktoś mówi, i milknie po wyjściu z kanału radia albo po wyciszeniu dźwięku (deafen). Ustawienia → *Radio serwera*: włącznik i głośność (domyślnie 20%). Adres jest zapisany w `RadioUrl` w `config.json`, a klient łączy się z nim bezpośrednio. **Wymaga zaktualizowanego serwera.** Nie obsługuje Ogg/Vorbis ani HLS (`.m3u8`).
+- **RDS radia:** obok nazwy kanału z radiem widać nazwę stacji i aktualnie grany utwór (np. `RDS ♪ Radio ZET – Artysta – Tytuł`), dla wszystkich na serwerze. Dane (metadane ICY w strumieniu, a gdy ich brak: status Icecast `status-json.xsl` i Shoutcast `7.html`) odczytuje **serwer** co ok. 15 s, więc klienci nie otwierają dodatkowych połączeń. **Wymaga zaktualizowanego serwera.**
+- **Głośność główna do 200%** (suwak na dole menu): dla cichych rozmówców i słabych słuchawek. Powyżej 100% napis głośności robi się pomarańczowy, a podwójne kliknięcie na suwaku wraca do 100%. Miękki ogranicznik na wyjściu zapobiega trzeszczeniu przy mocnym wzmocnieniu.
+- **Próg ostrzeżenia o wysokim pingu** wpisywany w Ustawieniach (w ms, domyślnie **100**, 0 = wyłączone).
+- **Głośność dźwięków powiadomień:** osobny suwak w Ustawieniach (domyślnie 20%), mnożony przez głośność główną. Po puszczeniu suwaka gra przykładowy dźwięk.
+- **Powiększenie awatara po najechaniu myszką** w oknie wyboru awatara (animowane, ok. 1,8x), żeby lepiej widzieć szczegóły.
+- **Serwer:** nowy komunikat `UserEvent` (utrata połączenia i powrót klienta). Starsze serwery go nie wysyłają, a starsze klienty go ignorują (ze starym serwerem nie zagrają `connection_lost` i `connected` dla innych osób).
+
+### Zmieniono
+- Dźwięki wejścia i wyjścia z kanału zależą od rangi osoby (Admin i Channel Admin mają własne).
+- Dźwięk utraty własnego połączenia to teraz `connection_lost`, a powrót po automatycznym ponownym połączeniu: `connected`.
+
+## [2.0.5]
+
+### Dodano
+- **Avatary na nakładce:** przy każdej osobie (mówiący, wejście i wyjście z serwera) widać jej avatar: gotowy, własny obraz albo kolorową literę. Mówiący ma zielone obramowanie.
+- **Własne gry w opcji „Pokaż innym, w co gram":** przycisk *Dodaj własne gry...* otwiera plik `games.txt` (obok `settings.json`), w którym dopisujesz linie `nazwa_procesu=Nazwa gry`. Zmiany działają bez restartu, a własne wpisy mają pierwszeństwo przed wbudowaną listą.
+- **Lista osób online po najechaniu na serwer** w oknie łączenia (tylko tam, nie w zakładce Serwery): podpowiedź z nickami osób, które są teraz na serwerze, odświeżana razem z liczbą online. Serwer wysyła nicki tylko gdy `PublicUserList` w `config.json` ma wartość `true` (domyślnie) i serwer nie ma hasła wejścia. **Żeby lista działała, serwer też trzeba zaktualizować**; ze starszym serwerem zobaczysz tylko liczbę osób.
+- Wbudowana lista gier rozszerzona z 68 do ok. 224 gier (m.in. Call of Duty 4, Metro Redux, Battlefield, Resident Evil, Assassin's Creed, Far Cry, gry strategiczne, survivalowe, indie i MMO).
+
+### Naprawiono
+- Ostrzeżenie kompilatora CS0108 w `OverlayWindow.cs` (stała `Margin` przesłaniała pole okna).
+
+## [2.0.0]
+
+### Dodano
+- **Nakładka w grach (overlay):** panel nad grami w wybranym rogu ekranu (lewy/prawy, górny/dolny). Pokazuje, kto aktualnie mówi, kto wszedł na serwer lub wyszedł oraz (opcjonalnie) opóźnienie. Nie przechwytuje myszki ani klawiatury, pojawia się na monitorze z aktywnym oknem i znika po rozłączeniu. Ustawienia → *Nakładka w grach* (włącznik, róg, ping, podgląd).
+- Plik `CHANGELOG.md`.
+
+### Usunięto
+- Zakładka **Użytkownicy** (jej funkcję pełni lista kanałów oraz, dla Admina, strona *Klienci*).
+
+### Zmieniono
+- Wersja podniesiona do 2.0.0 (klient, serwer, instalator).
+
+> Wcześniejsze wersje (do 1.10.0) nie mają wpisów w tym pliku.
