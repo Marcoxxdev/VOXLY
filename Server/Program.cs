@@ -1,0 +1,1154 @@
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
+using LiteNetLib;
+using LiteNetLib.Utils;
+using VoiceShared;
+
+// VOXLY Server by Marcoxxdev
+
+const string DefaultAdminPwd = "ZMIEN-MNIE-haslo-admina";
+const string cfgPath = "config.json", chPath = "channels.json", ranksPath = "ranks.json", clientsPath = "clients.json", journalPath = "journal.json", rolesPath = "roles.json";
+const int LobbyId = 1;
+var json = new JsonSerializerOptions { WriteIndented = true };
+
+Console.WriteLine("VOXLY Server by Marcoxxdev, wersja " + ((Assembly.GetEntryAssembly() ?? Assembly.GetExecutingAssembly()).GetName().Version?.ToString(3) ?? "?"));
+if (!File.Exists(cfgPath))
+{
+    File.WriteAllText(cfgPath, JsonSerializer.Serialize(new Config(), json));
+    Console.WriteLine("Utworzono config.json. Ustaw AdminPassword i uruchom ponownie.");
+    return;
+}
+var cfg = JsonSerializer.Deserialize<Config>(File.ReadAllText(cfgPath))!;
+
+// ---------- stan serwera (jeden wątek, bez locków) ----------
+var channels = LoadChannels();
+var journal = LoadJournal();   // dziennik zdarzeń: wejścia, wyjścia, utraty połączenia (ostatnie 2000)
+var roles = LoadRoles();       // własne rangi (id 3..7) z nazwą, kolorem i uprawnieniami (roles.json)
+var clients = LoadClients();   // rejestr klientów (online i offline), klucz = SHA-256 z ClientId; trzyma też stałe rangi i bany
+int nextClientId = clients.Count == 0 ? 1 : clients.Values.Max(c => c.Id) + 1;
+PruneClients();
+var users = new Dictionary<int, User>();
+string radioStation = "", radioTitle = "";   // co aktualnie nadaje radio ("RDS"), odczytane z metadanych ICY
+var radioLock = new object();
+(string Url, int Index, string Station, string Title)? radioPending = null;
+var radioList = new List<RadioMeta.Station>();   // stacje z playlisty (wczytane w tle)
+string radioListUrl = "";                       // adres, dla którego lista jest aktualna
+(string Url, List<RadioMeta.Station> List)? radioListPending = null;   // wynik z wątku tła, odbierany w głównej pętli (słownik użytkowników nie jest wielowątkowy)
+var recentLost = new Dictionary<string, (long At, int Channel)>();   // klucz klienta -> kiedy i z jakiego kanału utracił połączenie (do wykrycia powrotu)
+int nextChannelId = channels.Max(c => c.Id) + 1;
+byte[] voiceKey = RandomNumberGenerator.GetBytes(32);   // klucz głosu, wydawany po zalogowaniu
+string serverVersion = (Assembly.GetEntryAssembly() ?? Assembly.GetExecutingAssembly()).GetName().Version?.ToString(3) ?? "?";
+var colorRx = new Regex("^#[0-9A-Fa-f]{6}$");
+
+var listener = new EventBasedNetListener();
+var server = new NetManager(listener);
+var w = new NetDataWriter();
+
+listener.ConnectionRequestEvent += req =>
+{
+    if (server.ConnectedPeersCount >= cfg.MaxUsers) req.Reject();
+    else req.AcceptIfKey(Wire.ProtocolKey);
+};
+// stan serwera dla listy serwerów w kliencie (bez logowania): liczba osób online, limit, nazwa. Ograniczone do ok. 5 zapytań/s z jednego IP.
+server.UnconnectedMessagesEnabled = true;
+var statusLast = new Dictionary<System.Net.IPAddress, long>();
+listener.NetworkReceiveUnconnectedEvent += (ep, r, type) =>
+{
+    try
+    {
+        if (type != UnconnectedMessageType.BasicMessage || r.AvailableBytes < 8 || r.AvailableBytes > 64) return;
+        if (r.GetString(32) != Wire.StatusQuery) return;
+        int nonce = r.GetInt();
+        long t = Environment.TickCount64;
+        if (statusLast.TryGetValue(ep.Address, out var last) && t - last < 200) return;
+        if (statusLast.Count > 2000) statusLast.Clear();
+        statusLast[ep.Address] = t;
+        var sw = new NetDataWriter();
+        var onlineUsers = users.Values.Where(o => o.LoggedIn).ToList();
+        // lista nicków dla osób, które dopiero wybierają serwer: tylko gdy admin pozwala i serwer nie ma hasła wejścia
+        var names = cfg.PublicUserList && !cfg.ServerPasswordEnabled ? onlineUsers.Select(o => o.Nick) : null;
+        Wire.WriteStatusReply(sw, nonce, onlineUsers.Count, cfg.MaxUsers, cfg.ServerPasswordEnabled, cfg.ChannelsTitle, serverVersion, names);
+        server.SendUnconnectedMessage(sw, ep);
+    }
+    catch { }
+    finally { r.Recycle(); }
+};
+listener.PeerConnectedEvent += peer => users[peer.Id] = new User(peer);
+listener.PeerDisconnectedEvent += (peer, info) =>
+{
+    if (!users.Remove(peer.Id, out var u)) return;
+    u.Ctl?.Dispose();
+    EndCall(u);
+    if (u.LoggedIn)
+    {
+        Console.WriteLine($"[-] {u.Nick} ({info.Reason})");
+        var why = info.Reason.ToString();
+        Journal(u.Nick, u.Kicked ? (byte)4 : why is "RemoteConnectionClose" or "DisconnectPeerCalled" ? (byte)2 : (byte)3);   // 2 = wyszedł, 3 = utrata połączenia
+        if (u.Rec != null) { u.Rec.LastSeen = NowUnix(); SaveClients(); }
+        if (!u.Kicked && why is not ("RemoteConnectionClose" or "DisconnectPeerCalled"))
+        {
+            // utrata połączenia: zapamiętaj klienta (powrót da dźwięk "connected") i uprzedź pozostałych przed odświeżonym stanem
+            if (u.Key != null)
+            {
+                long now = NowUnix();
+                foreach (var k in recentLost.Where(kv => now - kv.Value.At > 300).Select(kv => kv.Key).ToList()) recentLost.Remove(k);
+                recentLost[u.Key] = (now, u.ChannelId);
+            }
+            UserEvent(1, peer.Id);
+        }
+        Broadcast();
+    }
+};
+listener.NetworkReceiveEvent += (peer, r, ch, dm) =>
+{
+    try { Handle(peer, r); }
+    catch (Exception ex) { Console.WriteLine($"Błędny pakiet od {peer.Address}: {ex.Message}"); }
+    finally { r.Recycle(); }
+};
+
+// ---------- pakiety ----------
+void Handle(NetPeer peer, NetPacketReader r)
+{
+    if (!users.TryGetValue(peer.Id, out var u)) return;
+    var type = (Pkt)r.GetByte();
+    switch (type)
+    {
+        case Pkt.Hello:
+        {
+            if (u.Ctl != null) return;
+            var clientPub = r.GetBytesWithLength();
+            using var ecdh = Crypto.NewKey();
+            u.Ctl = new AesGcm(Crypto.Derive(ecdh, clientPub), 16);
+            w.Reset();
+            w.Put((byte)Pkt.HelloReply);
+            w.PutBytesWithLength(ecdh.ExportSubjectPublicKeyInfo());
+            w.Put(cfg.ServerPasswordEnabled);
+            peer.Send(w, DeliveryMethod.ReliableOrdered);
+            break;
+        }
+        case Pkt.Audio:
+            // [Audio][seq u16][payload] -> [Audio][ID nadawcy][seq u16][payload]
+            if (!u.LoggedIn || r.AvailableBytes < 3) return;
+            w.Reset();
+            w.Put((byte)Pkt.Audio);
+            w.Put((ushort)peer.Id);
+            w.Put(r.RawData, r.Position, r.AvailableBytes);
+            if (u.CallWith >= 0)
+            {
+                // rozmowa prywatna: głos trafia tylko do rozmówcy (nie na kanał)
+                var partner = Find(u.CallWith);
+                if (partner != null) partner.Peer.Send(w, DeliveryMethod.Unreliable);
+            }
+            else
+                foreach (var o in users.Values)
+                    if (o.LoggedIn && o.Peer.Id != peer.Id && o.ChannelId == u.ChannelId)
+                        o.Peer.Send(w, DeliveryMethod.Unreliable);
+            break;
+        case Pkt.Secure:
+        {
+            if (u.Ctl == null) return;
+            var plain = Crypto.Open(u.Ctl, r.GetRemainingBytes());
+            if (plain != null) OnMsg(u, new NetDataReader(plain));
+            break;
+        }
+    }
+}
+
+void OnMsg(User u, NetDataReader r)
+{
+    var type = (Msg)r.GetByte();
+    if (type == Msg.Login) { DoLogin(u, r); return; }
+    if (!u.LoggedIn) return;
+    switch (type)
+    {
+        case Msg.Join: DoJoin(u, r); break;
+        case Msg.AdminLogin: DoAdminLogin(u, r); break;
+        case Msg.CreateChannel: DoCreate(u, r); break;
+        case Msg.DeleteChannel: DoDelete(u, r); break;
+        case Msg.EditChannel: DoEdit(u, r); break;
+        case Msg.MoveChannel: DoMove(u, r); break;
+        case Msg.SetRank: DoSetRank(u, r); break;
+        case Msg.Kick: DoKick(u, r); break;
+        case Msg.SetServerPassword: DoServerPwd(u, r); break;
+        case Msg.Chat: DoChat(u, r); break;
+        case Msg.SetAvatar: DoAvatar(u, r); break;
+        case Msg.SetAvatarImage: DoAvatarImage(u, r); break;
+        case Msg.SaveRank: DoSaveRank(u, r); break;
+        case Msg.DeleteRank: DoDeleteRank(u, r); break;
+        case Msg.WatchClients: DoWatchClients(u, r); break;
+        case Msg.SetTitle: DoSetTitle(u, r); break;
+        case Msg.SetRadio: DoSetRadio(u, r); break;
+        case Msg.SetRadioStation: DoSetRadioStation(u, r); break;
+        case Msg.SetMaxUsers: DoSetMaxUsers(u, r); break;
+        case Msg.WatchLog: DoWatchLog(u, r); break;
+        case Msg.MoveUser: DoMoveUser(u, r); break;
+        case Msg.Dm: DoDm(u, r); break;
+        case Msg.CallInvite: DoCallInvite(u, r); break;
+        case Msg.CallReply: DoCallReply(u, r); break;
+        case Msg.CallEnd: EndCall(u); break;
+        case Msg.SetAfk: u.Afk = r.GetBool(); Broadcast(); break;
+        case Msg.SetGame:
+        {
+            var g = Wire.CleanGame(r.GetString(Wire.MaxGame * 4));
+            if (g != u.Game) { u.Game = g; Broadcast(); }
+            break;
+        }
+        case Msg.ClientAction: DoClientAction(u, r); break;
+    }
+}
+
+void DoLogin(User u, NetDataReader r)
+{
+    if (u.LoggedIn) return;
+    var nick = r.GetString(Wire.MaxNick).Trim();
+    var pwd = r.GetString(Wire.MaxPassword);
+    var clientId = r.GetString(Wire.MaxClientId).Trim();
+    var avatar = r.GetByte();
+    if (cfg.ServerPasswordEnabled && !Pw.Same(pwd, cfg.ServerPassword))
+    {
+        Send(u, x => { x.Put((byte)Msg.LoginFailed); x.Put(pwd.Length == 0 ? "ServerPasswordRequired" : "ServerPasswordWrong"); });
+        Fail(u);
+        return;
+    }
+    var key0 = clientId.Length >= 8 ? Pw.KeyOf(clientId) : null;   // bez ClientId nie ma stałego wpisu w rejestrze
+    ClientRecord? existing = null;
+    if (key0 != null) clients.TryGetValue(key0, out existing);
+    if (existing is { Banned: true })
+    {
+        Console.WriteLine($"Odrzucono zbanowanego klienta: {nick} ({u.Peer.Address})");
+        Send(u, x => { x.Put((byte)Msg.LoginFailed); x.Put("Banned"); });
+        return;
+    }
+    if (nick.Length == 0) nick = "User" + u.Peer.Id;
+    // ten sam klient (ten sam ClientId) wraca po zerwaniu połączenia: usuwamy jego starą, "wiszącą" sesję
+    bool returned = false;   // klient wraca po utracie połączenia
+    int resumeCh = -1;       // kanał, na którym był przed utratą połączenia
+    if (key0 != null)
+    {
+        foreach (var old in users.Values.Where(o => o != u && o.LoggedIn && o.Key == key0).ToList())
+        { Journal(old.Nick, 3); resumeCh = old.ChannelId; old.LoggedIn = false; old.Peer.Disconnect(); returned = true; }
+        if (recentLost.Remove(key0, out var lost) && NowUnix() - lost.At <= 300) { returned = true; resumeCh = lost.Channel; }
+    }   // stare, "wiszące" połączenie = utrata połączenia
+    // nick musi być unikalny: nie może go używać nikt online ani żaden inny klient z rejestru (także offline)
+    bool taken = users.Values.Any(o => o != u && o.LoggedIn && o.Nick.Equals(nick, StringComparison.OrdinalIgnoreCase))
+              || clients.Values.Any(c => c != existing && c.Nick.Equals(nick, StringComparison.OrdinalIgnoreCase));
+    if (taken)
+    {
+        Console.WriteLine($"Odrzucono zajęty nick: {nick} ({u.Peer.Address})");
+        Send(u, x => { x.Put((byte)Msg.LoginFailed); x.Put("NickTaken"); });
+        return;
+    }
+    var rec0 = key0 == null ? null : GetOrCreateRecord(key0, nick);
+    u.Nick = nick; u.LoggedIn = true; u.LoginTick = Environment.TickCount64; u.ChannelId = LobbyId; u.Fails = 0;
+    u.Avatar = avatar <= Wire.AvatarCount ? avatar : (byte)0;
+    u.Key = key0; u.Rec = rec0;
+    ApplyStoredRank(u);
+    if (returned && resumeCh > 0 && resumeCh != LobbyId)   // po utracie połączenia wracamy na ostatni kanał, nie do Lobby
+    {
+        var rc = channels.FirstOrDefault(c => c.Id == resumeCh);
+        if (rc != null && CanEnter(u, rc)) u.ChannelId = rc.Id;   // hasło kanału nie jest pytane ponownie: ta sama osoba była tam przed chwilą
+    }
+    if (u.Rec != null) { u.Rec.Nick = u.Nick; u.Rec.LastSeen = NowUnix(); SaveClients(); }
+    Console.WriteLine($"[+] {u.Nick} ({u.Peer.Address}){(u.Rank != Rank.User ? " [" + u.Rank + "]" : "")}");
+    Journal(u.Nick, 1);
+    Send(u, x => { x.Put((byte)Msg.Welcome); x.Put(u.Peer.Id); x.PutBytesWithLength(voiceKey); });
+    if (returned) UserEvent(2, u.Peer.Id);   // wszyscy (z nim włącznie) dostają to przed odświeżonym stanem
+    Broadcast();
+    SendRoles(u);       // własne rangi i ich uprawnienia
+    SendRadio(u);       // adres radia i kanał, na którym gra
+    SendRadioNow(u);    // nazwa stacji i bieżący utwór
+    SendAvatarsTo(u);   // własne awatary osób, które już są na serwerze
+}
+
+void DoJoin(User u, NetDataReader r)
+{
+    int id = r.GetInt(); var pwd = r.GetString(Wire.MaxPassword);
+    var ch = channels.FirstOrDefault(c => c.Id == id);
+    if (ch == null || u.ChannelId == id) return;
+    if (!CanEnter(u, ch)) { Err(u, "RankRequired"); return; }
+    if (ch.HasPw && !(Has(u, Perm.EnterAll) || CanEditChannel(u, id)) && !ch.Check(pwd)) { Err(u, "WrongChannelPassword"); Fail(u); return; }
+    u.Fails = 0; u.ChannelId = id; Broadcast();
+}
+
+void DoAdminLogin(User u, NetDataReader r)
+{
+    var pwd = r.GetString(Wire.MaxPassword);
+    if (cfg.AdminPassword == DefaultAdminPwd || cfg.AdminPassword.Length == 0)
+    { Err(u, "AdminNotConfigured"); return; }
+    bool ok = Pw.Same(pwd, cfg.AdminPassword);
+    if (ok) { u.Rank = Rank.Admin; u.AdminChannelId = -1; u.Fails = 0; StoreRank(u); } else Fail(u);   // hasło daje stałą rangę Admin
+    Console.WriteLine($"Logowanie admina {(ok ? "OK" : "BŁĄD")}: {u.Nick}");
+    Send(u, x => { x.Put((byte)Msg.AdminResult); x.Put(ok); x.Put(cfg.ServerPasswordEnabled); });
+    if (ok) Broadcast();
+}
+
+void DoCreate(User u, NetDataReader r)
+{
+    if (!Has(u, Perm.ManageChannels)) { NoPerm(u); return; }
+    var name = r.GetString(Wire.MaxChannelName).Trim(); var color = r.GetString(16); var pwd = r.GetString(Wire.MaxPassword);
+    byte access = r.GetByte();
+    if (name.Length == 0 || !colorRx.IsMatch(color)) { Err(u, "InvalidNameOrColor"); return; }
+    if (channels.Count >= Wire.MaxChannels) { Err(u, "ChannelLimit"); return; }
+    var c = new ChannelData { Id = nextChannelId++, Name = name, Color = color, Access = (access & AccessMask()) | 4 };
+    c.SetPassword(pwd);
+    channels.Add(c); SaveChannels(); Broadcast();
+}
+
+void DoDelete(User u, NetDataReader r)
+{
+    if (!Has(u, Perm.ManageChannels)) { NoPerm(u); return; }
+    int id = r.GetInt();
+    if (id == LobbyId) { Err(u, "LobbyProtected"); return; }
+    if (channels.RemoveAll(c => c.Id == id) == 0) return;
+    foreach (var o in users.Values)
+    {
+        if (o.ChannelId == id) o.ChannelId = LobbyId;
+        if (o.Rank == Rank.ChannelAdmin && o.AdminChannelId == id) { o.Rank = Rank.User; o.AdminChannelId = -1; }
+    }
+    bool ranksChanged = false;
+    foreach (var rec in clients.Values.Where(x => x.Rank == Rank.ChannelAdmin && x.AdminChannelId == id))
+    { rec.Rank = Rank.User; rec.AdminChannelId = -1; ranksChanged = true; }
+    if (ranksChanged) SaveClients();
+    if (cfg.RadioChannelId == id)   // usunięto kanał z radiem: radio wraca do Lobby
+    {
+        cfg.RadioChannelId = LobbyId; SaveConfig();
+        foreach (var o in users.Values.Where(x => x.LoggedIn).ToList()) SendRadio(o);
+    }
+    foreach (var o in users.Values.ToList()) Evict(o);
+    SaveChannels(); Broadcast();
+}
+
+void DoEdit(User u, NetDataReader r)
+{
+    int id = r.GetInt();
+    var name = r.GetString(Wire.MaxChannelName).Trim(); var color = r.GetString(16);
+    byte mode = r.GetByte(); var pwd = r.GetString(Wire.MaxPassword); byte access = r.GetByte();
+    if (!CanEditChannel(u, id)) { NoPerm(u); return; }
+    var ch = channels.FirstOrDefault(c => c.Id == id);
+    if (ch == null || name.Length == 0 || !colorRx.IsMatch(color)) { Err(u, "InvalidChannelData"); return; }
+    ch.Name = name; ch.Color = color;
+    if (Has(u, Perm.ManageChannels) && id != LobbyId)   // dostęp według rang zmienia tylko ten, kto zarządza kanałami; Lobby jest zawsze otwarte
+    {
+        ch.Access = (access & AccessMask()) | 4;
+        foreach (var o in users.Values.Where(x => x.LoggedIn && x.ChannelId == id).ToList()) Evict(o);
+    }
+    if (mode == 1) ch.SetPassword(null);                       // usuń hasło
+    else if (mode == 2 && pwd.Length > 0) ch.SetPassword(pwd); // ustaw nowe hasło (0 = bez zmian)
+    SaveChannels(); Broadcast();
+}
+
+void DoMove(User u, NetDataReader r)
+{
+    if (!Has(u, Perm.ManageChannels)) { NoPerm(u); return; }
+    int id = r.GetInt(), idx = r.GetInt();
+    int cur = channels.FindIndex(c => c.Id == id);
+    if (cur < 0) return;
+    var ch = channels[cur];
+    channels.RemoveAt(cur);
+    channels.Insert(Math.Clamp(idx, 0, channels.Count), ch);
+    SaveChannels(); Broadcast();
+}
+
+void DoSetRank(User u, NetDataReader r)
+{
+    if (!Has(u, Perm.AssignRanks)) { NoPerm(u); return; }
+    int uid = r.GetInt(); var rank = (Rank)r.GetByte(); int cid = r.GetInt();
+    if (!users.TryGetValue(uid, out var t) || !t.LoggedIn || !ValidRank(rank)) return;
+    if (t == u) { Err(u, "OwnRank"); return; }
+    if (!CanAssign(u, rank, t.Rank)) { NoPerm(u); return; }
+    if (rank == Rank.ChannelAdmin && !channels.Any(c => c.Id == cid)) return;
+    t.Rank = rank; t.AdminChannelId = rank == Rank.ChannelAdmin ? cid : -1;
+    StoreRank(t);
+    Evict(t);
+    Console.WriteLine($"Ranga {rank} dla {t.Nick} (nadał: {u.Nick}){(t.Key == null ? " - tymczasowa (klient bez ClientId)" : ", zapisana na stałe")}");
+    Broadcast();
+}
+
+void DoKick(User u, NetDataReader r)
+{
+    int uid = r.GetInt();
+    if (!users.TryGetValue(uid, out var t) || !t.LoggedIn || t.ChannelId == LobbyId) return;
+    if (!CanKickFrom(u, t.ChannelId) || Protected(u, t.Rank)) { NoPerm(u); return; }
+    t.ChannelId = LobbyId;
+    Err(t, "MovedToLobby", u.Nick);
+    Broadcast();
+}
+
+void DoServerPwd(User u, NetDataReader r)
+{
+    if (!Has(u, Perm.ServerSettings)) { NoPerm(u); return; }
+    bool enabled = r.GetBool(); var pwd = r.GetString(Wire.MaxPassword);
+    if (enabled && pwd.Length == 0 && cfg.ServerPassword.Length == 0) { Err(u, "EnterServerPassword"); return; }
+    cfg.ServerPasswordEnabled = enabled;
+    if (pwd.Length > 0) cfg.ServerPassword = pwd;
+    SaveConfig();
+    Console.WriteLine($"Hasło serwera {(enabled ? "WŁĄCZONE" : "wyłączone")} (zmienił: {u.Nick})");
+    Send(u, x => { x.Put((byte)Msg.AdminResult); x.Put(true); x.Put(cfg.ServerPasswordEnabled); });
+}
+
+void DoAvatar(User u, NetDataReader r)
+{
+    var a = r.GetByte();
+    if (a > Wire.AvatarCount || a == u.Avatar) return;
+    u.Avatar = a;
+    Broadcast();
+}
+
+// własny awatar (obrazek 64x64): serwer tylko waliduje i przekazuje dalej, w pamięci (klient wysyła go po każdym zalogowaniu)
+void DoAvatarImage(User u, NetDataReader r)
+{
+    var data = r.GetBytesWithLength();
+    long now = Environment.TickCount64;
+    if (data.Length > 0 && now - u.AvatarAt < 2000) return;       // wysyłanie nie częściej niż co 2 s (usunięcie zawsze działa)
+    if (data.Length > 0 && Wire.UnpackAvatar(data) == null) return;   // uszkodzone albo zły rozmiar
+    u.AvatarAt = now;
+    u.AvatarImg = data.Length == 0 ? null : data;
+    var w = new NetDataWriter();
+    w.Put((byte)Msg.AvatarImage); w.Put(u.Peer.Id); w.PutBytesWithLength(u.AvatarImg ?? Array.Empty<byte>());
+    var bytes = w.CopyData();
+    foreach (var o in users.Values.Where(x => x.LoggedIn)) Transmit(o, bytes);
+}
+
+void SendAvatarsTo(User to)
+{
+    foreach (var o in users.Values.Where(x => x.LoggedIn && x != to && x.AvatarImg != null).ToList())
+    {
+        var w = new NetDataWriter();
+        w.Put((byte)Msg.AvatarImage); w.Put(o.Peer.Id); w.PutBytesWithLength(o.AvatarImg!);
+        Transmit(to, w.CopyData());
+    }
+}
+
+void DoChat(User u, NetDataReader r)
+{
+    var text = r.GetString(Wire.MaxChat).Trim();
+    if (text.Length == 0) return;
+    foreach (var o in users.Values.Where(x => x.LoggedIn && x.ChannelId == u.ChannelId))
+        Send(o, x => { x.Put((byte)Msg.Chat); x.Put(u.Peer.Id); x.Put(text); });
+}
+
+// ---------- pomocnicze ----------
+bool IsAdmin(User u) => u.Rank == Rank.Admin;
+
+// ---------- własne rangi i uprawnienia ----------
+RoleDef? RoleOf(Rank r) => (byte)r >= Wire.FirstCustomRank ? roles.FirstOrDefault(x => x.Id == (byte)r) : null;
+int PermsOf(User u) => u.Rank == Rank.Admin ? Wire.AllPerms : (RoleOf(u.Rank)?.Perms ?? 0);
+bool Has(User u, Perm p) => (PermsOf(u) & (int)p) == (int)p;
+bool IsScopedCa(User u, int channelId) => u.Rank == Rank.ChannelAdmin && u.AdminChannelId == channelId;
+bool CanEditChannel(User u, int channelId) => Has(u, Perm.ManageChannels) || IsScopedCa(u, channelId);
+bool CanKickFrom(User u, int channelId) => Has(u, Perm.MoveUsers) || IsScopedCa(u, channelId);
+bool CanEnter(User u, ChannelData ch) => Has(u, Perm.EnterAll) || IsScopedCa(u, ch.Id) || Wire.Allows((byte)ch.Access, u.Rank);
+bool ValidRank(Rank r) => (byte)r <= (byte)Rank.Admin || RoleOf(r) != null;
+int AccessMask() => roles.Aggregate(7, (m, x) => m | (1 << x.Id));   // bity rang, które istnieją (0..2 wbudowane + własne)
+
+// Czy u może ustawić rangę newRank osobie, która ma teraz targetRank. Admin: zawsze. Inni z uprawnieniem AssignRanks: tylko User i własne
+// rangi, i nigdy z większą liczbą uprawnień, niż sami mają; nie ruszają też Admina, Channel Admina ani osób z uprawnieniami, których sami nie mają.
+bool CanAssign(User u, Rank newRank, Rank targetRank)
+{
+    if (IsAdmin(u)) return true;
+    if (!Has(u, Perm.AssignRanks)) return false;
+    if (targetRank is Rank.Admin or Rank.ChannelAdmin || newRank is Rank.Admin or Rank.ChannelAdmin) return false;
+    int mine = PermsOf(u);
+    if (RoleOf(targetRank) is { } tr && (tr.Perms & ~mine) != 0) return false;
+    if (RoleOf(newRank) is { } nr && (nr.Perms & ~mine) != 0) return false;
+    return true;
+}
+
+// Czy cel o randze targetRank jest chroniony przed wyrzuceniem, banem i przenoszeniem przez u.
+bool Protected(User u, Rank targetRank)
+{
+    if (IsAdmin(u)) return false;
+    if (targetRank == Rank.Admin) return true;
+    if (u.Rank == Rank.ChannelAdmin) return false;          // Channel Admin chroni tylko Admina (jak dotąd)
+    if (targetRank == Rank.ChannelAdmin) return true;
+    return RoleOf(targetRank) is { } d && (d.Perms & ~PermsOf(u)) != 0;
+}
+
+byte[] RolesBytes()
+{
+    var w = new NetDataWriter();
+    Wire.WriteRankDefs(w, roles.Select(x => new RankDef(x.Id, x.Name, x.Color, x.Perms)).ToList());
+    return w.CopyData();
+}
+void SendRoles(User to) => Transmit(to, RolesBytes());
+void BroadcastRoles() { var b = RolesBytes(); foreach (var o in users.Values.Where(x => x.LoggedIn)) Transmit(o, b); }
+
+void DoSaveRank(User u, NetDataReader r)
+{
+    byte id = r.GetByte(); var name = r.GetString(Wire.MaxRankName).Trim(); var color = r.GetString(16); int perms = r.GetInt() & Wire.AllPerms;
+    if (!IsAdmin(u)) { NoPerm(u); return; }
+    if (name.Length == 0 || !colorRx.IsMatch(color)) { Err(u, "InvalidRankData"); return; }
+    if (name.ToLowerInvariant() is "user" or "admin" or "channel admin" || roles.Any(x => x.Id != id && x.Name.Equals(name, StringComparison.OrdinalIgnoreCase)))
+    { Err(u, "RankNameTaken"); return; }
+    RoleDef? def;
+    if (id == Wire.NewRank)
+    {
+        byte free = 0;
+        for (byte i = Wire.FirstCustomRank; i <= Wire.MaxRankId; i++) if (roles.All(x => x.Id != i)) { free = i; break; }
+        if (free == 0) { Err(u, "RankLimit"); return; }
+        def = new RoleDef { Id = free }; roles.Add(def);
+        foreach (var c in channels) c.Access |= 1 << free;   // nowa ranga wchodzi na istniejące kanały (Admin może to zmienić w edycji kanału)
+        SaveChannels();
+    }
+    else
+    {
+        def = roles.FirstOrDefault(x => x.Id == id);
+        if (def == null) return;
+    }
+    def.Name = name; def.Color = color; def.Perms = perms;
+    SaveRoles();
+    Console.WriteLine($"Ranga \"{name}\" zapisana (uprawnienia: {(Perm)perms}) przez {u.Nick}");
+    foreach (var o in users.Values.Where(x => x.LoggedIn && x.Rank == (Rank)def.Id).ToList()) Evict(o);
+    BroadcastRoles(); Broadcast();
+}
+
+void DoDeleteRank(User u, NetDataReader r)
+{
+    byte id = r.GetByte();
+    if (!IsAdmin(u)) { NoPerm(u); return; }
+    var def = id >= Wire.FirstCustomRank ? roles.FirstOrDefault(x => x.Id == id) : null;
+    if (def == null) return;
+    roles.Remove(def); SaveRoles();
+    foreach (var o in users.Values) if (o.Rank == (Rank)id) { o.Rank = Rank.User; o.AdminChannelId = -1; }
+    foreach (var rec in clients.Values.Where(x => x.Rank == (Rank)id)) { rec.Rank = Rank.User; rec.AdminChannelId = -1; }
+    foreach (var c in channels) c.Access &= ~(1 << id);
+    SaveClients(); SaveChannels();
+    Console.WriteLine($"Usunięto rangę \"{def.Name}\" (przez {u.Nick})");
+    foreach (var o in users.Values.Where(x => x.LoggedIn).ToList()) Evict(o);
+    BroadcastRoles(); Broadcast();
+}
+
+void SaveRoles()
+{
+    try { File.WriteAllText(rolesPath, JsonSerializer.Serialize(roles, json)); }
+    catch (Exception ex) { Console.WriteLine($"Nie można zapisać {rolesPath}: {ex.Message}"); }
+}
+
+List<RoleDef> LoadRoles()
+{
+    try
+    {
+        if (File.Exists(rolesPath))
+            return (JsonSerializer.Deserialize<List<RoleDef>>(File.ReadAllText(rolesPath)) ?? new())
+                .Where(x => x.Id >= Wire.FirstCustomRank && x.Id <= Wire.MaxRankId && x.Name.Length > 0).GroupBy(x => x.Id).Select(g => g.First()).ToList();
+    }
+    catch (Exception ex) { Console.WriteLine($"Nie można odczytać {rolesPath}: {ex.Message}"); }
+    return new();
+}
+
+// Jeśli ranga użytkownika nie ma już dostępu do jego kanału (zmiana dostępu lub rangi), przenosimy go do Lobby.
+void Evict(User o)
+{
+    var ch = channels.FirstOrDefault(c => c.Id == o.ChannelId);
+    if (ch == null || CanEnter(o, ch)) return;
+    o.ChannelId = LobbyId;
+    Err(o, "AccessRevoked", ch.Name);
+}
+
+void NoPerm(User u) => Err(u, "NoPermission");
+void Err(User u, string code, string arg = "") => Send(u, x => { x.Put((byte)Msg.Error); x.Put(code); x.Put(arg); });
+
+// ---------- rejestr klientów ----------
+long NowUnix() => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+
+ClientRecord GetOrCreateRecord(string key, string nick)
+{
+    if (clients.TryGetValue(key, out var rec)) return rec;
+    rec = new ClientRecord { Id = nextClientId++, Key = key, Nick = nick, FirstSeen = NowUnix(), LastSeen = NowUnix() };
+    clients[key] = rec;
+    SaveClients();
+    return rec;
+}
+
+// Stała ranga: zapisana w rejestrze pod kluczem klienta, wraca przy każdym kolejnym połączeniu.
+// Hasło admina (DoAdminLogin) też zapisuje rangę Admin na stałe (cofnięcie: Admin zmienia rangę w oknie zarządzania).
+void ApplyStoredRank(User u)
+{
+    var rec = u.Rec;
+    if (rec == null) return;
+    if (rec.Rank == Rank.Admin) { u.Rank = Rank.Admin; u.AdminChannelId = -1; }
+    else if (rec.Rank == Rank.ChannelAdmin && channels.Any(c => c.Id == rec.AdminChannelId))
+    { u.Rank = Rank.ChannelAdmin; u.AdminChannelId = rec.AdminChannelId; }
+    else if (RoleOf(rec.Rank) != null) { u.Rank = rec.Rank; u.AdminChannelId = -1; }   // własna ranga
+    else if (rec.Rank != Rank.User) { rec.Rank = Rank.User; rec.AdminChannelId = -1; SaveClients(); }   // nieaktualny wpis (np. usunięty kanał albo ranga)
+}
+
+void StoreRank(User t)
+{
+    if (t.Rec == null) return;
+    t.Rec.Rank = t.Rank; t.Rec.AdminChannelId = t.AdminChannelId;
+    SaveClients();
+}
+
+List<ClientInfo> ClientInfos(User forWho) =>
+    clients.Values.OrderBy(r => r.Id).Select(r =>
+    {
+        var o = users.Values.FirstOrDefault(x => x.LoggedIn && x.Rec == r);
+        return new ClientInfo(r.Id, o?.Nick ?? r.Nick, o != null, o?.ChannelId ?? -1,
+            o != null ? o.Rank : r.Rank, o != null ? o.AdminChannelId : r.AdminChannelId,
+            r.Banned, r.LastSeen, r.FirstSeen, forWho.Rec == r);
+    }).ToList();
+
+void SendClients(User admin)
+{
+    var inner = new NetDataWriter();
+    Wire.WriteClients(inner, ClientInfos(admin));
+    Transmit(admin, inner.CopyData());
+}
+
+// Admini, którzy mają otwartą stronę „Klienci”, dostają odświeżoną listę po każdej zmianie.
+void PushClients()
+{
+    foreach (var a in users.Values.Where(x => x.LoggedIn && x.Watch && Has(x, Perm.ViewClients)).ToList()) SendClients(a);
+}
+
+User? Find(int peerId) => users.TryGetValue(peerId, out var found) && found.LoggedIn ? found : null;
+
+// Admin przenosi użytkownika na wskazany kanał (przeciągnięcie w kliencie). Siebie przenosi się zwykłym wejściem (Join).
+void DoMoveUser(User u, NetDataReader r)
+{
+    int uid = r.GetInt(), cid = r.GetInt();
+    var t = Find(uid);
+    if (t == null || !channels.Any(c => c.Id == cid) || t.ChannelId == cid) return;
+    if (!Has(u, Perm.MoveUsers) || (t != u && Protected(u, t.Rank))) { NoPerm(u); return; }
+    t.ChannelId = cid;
+    if (t != u) Err(t, "MovedByAdmin", u.Nick);
+    Broadcast();
+}
+
+// Wiadomość prywatna: serwer tylko przekazuje ją adresatowi online (historia jest zapisywana lokalnie w kliencie).
+void DoDm(User u, NetDataReader r)
+{
+    int to = r.GetInt();
+    var text = r.GetString(Wire.MaxDm).Trim();
+    if (text.Length == 0) return;
+    var t = Find(to);
+    if (t == null || t == u) { Err(u, "UserOffline"); return; }
+    Send(t, x => { x.Put((byte)Msg.Dm); x.Put(u.Peer.Id); x.Put(u.Nick); x.Put(text); });
+}
+
+void DoCallInvite(User u, NetDataReader r)
+{
+    var t = Find(r.GetInt());
+    if (t == null || t == u) { Err(u, "UserOffline"); return; }
+    if (u.CallWith >= 0 || u.OutgoingTo >= 0 || u.IncomingFrom >= 0) { Err(u, "AlreadyInCall"); return; }
+    if (t.CallWith >= 0 || t.IncomingFrom >= 0 || t.OutgoingTo >= 0) { Err(u, "UserBusy"); return; }
+    u.OutgoingTo = t.Peer.Id; t.IncomingFrom = u.Peer.Id;
+    Send(t, x => { x.Put((byte)Msg.CallInvite); x.Put(u.Peer.Id); x.Put(u.Nick); });
+}
+
+void DoCallReply(User u, NetDataReader r)   // odpowiada adresat
+{
+    int from = r.GetInt(); bool accept = r.GetBool();
+    var caller = Find(from);
+    if (caller == null || u.IncomingFrom != from) return;
+    u.IncomingFrom = -1; caller.OutgoingTo = -1;
+    if (accept) { u.CallWith = caller.Peer.Id; caller.CallWith = u.Peer.Id; }
+    Send(caller, x => { x.Put((byte)Msg.CallReply); x.Put(u.Peer.Id); x.Put(accept); });
+}
+
+// Kończy rozmowę, anuluje dzwonienie albo odrzuca połączenie przychodzące (także przy rozłączeniu klienta).
+void EndCall(User u)
+{
+    if (u.CallWith >= 0)
+    {
+        var partner = Find(u.CallWith);
+        u.CallWith = -1;
+        if (partner != null) { partner.CallWith = -1; Send(partner, x => { x.Put((byte)Msg.CallEnd); x.Put(u.Peer.Id); }); }
+    }
+    if (u.OutgoingTo >= 0)
+    {
+        var callee = Find(u.OutgoingTo);
+        u.OutgoingTo = -1;
+        if (callee != null) { callee.IncomingFrom = -1; Send(callee, x => { x.Put((byte)Msg.CallEnd); x.Put(u.Peer.Id); }); }
+    }
+    if (u.IncomingFrom >= 0)
+    {
+        var caller = Find(u.IncomingFrom);
+        u.IncomingFrom = -1;
+        if (caller != null) { caller.OutgoingTo = -1; Send(caller, x => { x.Put((byte)Msg.CallReply); x.Put(u.Peer.Id); x.Put(false); }); }
+    }
+}
+
+// Admin zmienia limit użytkowników. Obowiązuje od razu dla nowych połączeń; osoby już połączone nie są rozłączane.
+void DoSetMaxUsers(User u, NetDataReader r)
+{
+    if (!Has(u, Perm.ServerSettings)) { NoPerm(u); return; }
+    int n = r.GetInt();
+    if (n < 1 || n > Wire.MaxUsersLimit) { Err(u, "InvalidMaxUsers"); return; }
+    cfg.MaxUsers = n;
+    SaveConfig();
+    Console.WriteLine($"Limit użytkowników: {n} (ustawił: {u.Nick})");
+    Broadcast();
+}
+
+// ---------- dziennik zdarzeń ----------
+List<LogInfo> LoadJournal()
+{
+    try { if (File.Exists(journalPath)) return JsonSerializer.Deserialize<List<LogInfo>>(File.ReadAllText(journalPath)) ?? new(); }
+    catch (Exception ex) { Console.WriteLine($"Nie można odczytać {journalPath}: {ex.Message}"); }
+    return new();
+}
+
+void SaveJournal()
+{
+    try { File.WriteAllText(journalPath, JsonSerializer.Serialize(journal)); }
+    catch (Exception ex) { Console.WriteLine($"Nie można zapisać {journalPath}: {ex.Message}"); }
+}
+
+// Zapisuje zdarzenie z aktualną godziną i od razu wysyła je adminom, którzy mają otwarty dziennik.
+/// <summary>Zdarzenie dla wszystkich zalogowanych: 1 = ktoś utracił połączenie, 2 = ktoś wrócił po utracie połączenia (klienty odtwarzają dźwięk).</summary>
+void UserEvent(byte kind, int id)
+{
+    foreach (var o in users.Values.Where(x => x.LoggedIn).ToList())
+        Send(o, x => { x.Put((byte)Msg.UserEvent); x.Put(kind); x.Put(id); });
+}
+
+void Journal(string nick, byte kind)
+{
+    var entry = new LogInfo(NowUnix(), nick, kind);
+    journal.Add(entry);
+    if (journal.Count > 2000) journal.RemoveRange(0, journal.Count - 2000);
+    SaveJournal();
+    foreach (var a in users.Values.Where(x => x.LoggedIn && x.WatchLog && Has(x, Perm.ViewLog)).ToList())
+        Send(a, x => { x.Put((byte)Msg.LogEntry); x.Put(entry.Time); x.Put(entry.Nick); x.Put(entry.Kind); });
+}
+
+void DoWatchLog(User u, NetDataReader r)
+{
+    bool watch = r.GetBool();
+    if (!Has(u, Perm.ViewLog)) { u.WatchLog = false; return; }
+    u.WatchLog = watch;
+    if (!watch) return;
+    var inner = new NetDataWriter();
+    Wire.WriteLog(inner, journal, 500);
+    Transmit(u, inner.CopyData());
+}
+
+void DoSetTitle(User u, NetDataReader r)
+{
+    if (!Has(u, Perm.ServerSettings)) { NoPerm(u); return; }
+    cfg.ChannelsTitle = r.GetString(Wire.MaxTitle).Trim();
+    SaveConfig();
+    Console.WriteLine($"Nazwa listy kanałów: \"{cfg.ChannelsTitle}\" (ustawił: {u.Nick})");
+    Broadcast();
+}
+
+/// <summary>Ping i czas online każdego zalogowanego: wszyscy widzą je przy nickach. Porcje po 100 osób, żeby wiadomość mieściła się w kilku pakietach.</summary>
+void BroadcastStats()
+{
+    var everyone = users.Values.Where(u2 => u2.LoggedIn).ToList();
+    if (everyone.Count == 0) return;
+    long nowTick = Environment.TickCount64;
+    foreach (var chunk in everyone.Chunk(100))
+    {
+        var rows = chunk.Select(u2 => (Id: u2.Peer.Id, Ping: (ushort)Math.Clamp(u2.Peer.Ping, 0, ushort.MaxValue), Secs: (uint)Math.Max(0, (nowTick - u2.LoginTick) / 1000))).ToList();
+        foreach (var target in everyone)
+            Send(target, x =>
+            {
+                x.Put((byte)Msg.UserStats); x.Put((ushort)rows.Count);
+                foreach (var row in rows) { x.Put(row.Id); x.Put(row.Ping); x.Put(row.Secs); }
+            });
+    }
+}
+
+void SendRadioNow(User o) => Send(o, x => { x.Put((byte)Msg.RadioNow); x.Put(radioStation); x.Put(radioTitle); });
+
+bool RadioListKnown() => radioListUrl == (cfg.RadioUrl ?? "") && radioList.Count > 0;
+int RadioIdx() => radioList.Count == 0 ? 0 : Math.Clamp(cfg.RadioIndex, 0, radioList.Count - 1);
+
+/// <summary>Radio: aktualny adres do odtwarzania (adres wybranej stacji) i kanał, plus konfiguracja i numer stacji. Dopóki lista stacji nie jest znana, klienci nie dostają adresu do odtwarzania.</summary>
+void SendRadio(User o)
+{
+    string url = cfg.RadioUrl ?? "";
+    if (url.Length == 0 || RadioListKnown())
+    {
+        string play = url.Length == 0 ? "" : radioList[RadioIdx()].Url;
+        Send(o, x => { x.Put((byte)Msg.RadioInfo); x.Put(play); x.Put(cfg.RadioChannelId); });
+    }
+    int idx = RadioIdx(), count = RadioListKnown() ? radioList.Count : 0;
+    string name = count > 0 ? radioList[idx].Name : "";
+    Send(o, x => { x.Put((byte)Msg.RadioConfig); x.Put(url); x.Put((ushort)idx); x.Put((ushort)count); x.Put(name); });
+}
+
+void DoSetRadioStation(User u, NetDataReader r)
+{
+    if (!Has(u, Perm.ServerSettings)) { NoPerm(u); return; }
+    int n = radioList.Count;
+    if (!RadioListKnown() || n < 2) return;
+    int i = (r.GetUShort() % n + n) % n;
+    if (i == RadioIdx()) return;
+    cfg.RadioIndex = i; SaveConfig();
+    radioStation = radioTitle = "";   // nowa stacja: stare dane RDS tracą ważność
+    Console.WriteLine($"Radio: stacja {i + 1}/{n} \"{radioList[i].Name}\" (zmienił: {u.Nick})");
+    foreach (var o in users.Values.Where(x => x.LoggedIn).ToList()) { SendRadio(o); SendRadioNow(o); }
+}
+
+void DoSetRadio(User u, NetDataReader r)
+{
+    if (!Has(u, Perm.ServerSettings)) { NoPerm(u); return; }
+    var url = r.GetString(Wire.MaxRadioUrl * 4).Trim();
+    // tylko http(s), bez spacji; pusty adres wyłącza radio
+    if (url.Length > 0 && (url.Length > Wire.MaxRadioUrl || url.Any(char.IsWhiteSpace) ||
+        !Uri.TryCreate(url, UriKind.Absolute, out var uri) || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)))
+    { Err(u, "BadRadioUrl"); return; }
+    int chId = r.AvailableBytes >= 4 ? r.GetInt() : cfg.RadioChannelId;   // starszy klient nie podaje kanału: zostaje dotychczasowy
+    if (!channels.Any(c => c.Id == chId)) { Err(u, "BadRadioChannel"); return; }
+    if (url != (cfg.RadioUrl ?? "")) { radioList = new(); radioListUrl = ""; cfg.RadioIndex = 0; }   // nowy adres: lista stacji wczytana od nowa
+    cfg.RadioUrl = url; cfg.RadioChannelId = chId; SaveConfig();
+    Console.WriteLine($"Radio: {(url.Length == 0 ? "wyłączone" : url)} na kanale {chId} (ustawił: {u.Nick})");
+    radioStation = radioTitle = "";   // nowy adres: stare dane przestają obowiązywać, nowe przyjdą z najbliższego odczytu
+    foreach (var o in users.Values.Where(x => x.LoggedIn).ToList()) { SendRadio(o); SendRadioNow(o); }
+}
+
+void DoWatchClients(User u, NetDataReader r)
+{
+    bool watch = r.GetBool();
+    if (!Has(u, Perm.ViewClients)) { u.Watch = false; return; }
+    u.Watch = watch;
+    if (watch) SendClients(u);
+}
+
+void DoClientAction(User u, NetDataReader r)
+{
+    int id = r.GetInt(); byte act = r.GetByte(); var rank = (Rank)r.GetByte(); int cid = r.GetInt();
+    var needed = act switch { Wire.ActSetRank => Perm.AssignRanks, Wire.ActKick => Perm.Kick, Wire.ActBan or Wire.ActUnban or Wire.ActForget => Perm.Ban, _ => Perm.None };
+    if (needed == Perm.None || !Has(u, needed)) { NoPerm(u); return; }
+    var rec = clients.Values.FirstOrDefault(x => x.Id == id);
+    if (rec == null) return;
+    if (rec == u.Rec) { Err(u, "SelfAction"); return; }
+    if (act != Wire.ActSetRank && Protected(u, rec.Rank)) { NoPerm(u); return; }
+    var online = users.Values.FirstOrDefault(o => o.LoggedIn && o.Rec == rec);
+    switch (act)
+    {
+        case Wire.ActSetRank:
+            if (!ValidRank(rank)) return;
+            if (!CanAssign(u, rank, rec.Rank)) { NoPerm(u); return; }
+            if (rank == Rank.ChannelAdmin && !channels.Any(c => c.Id == cid)) return;
+            rec.Rank = rank; rec.AdminChannelId = rank == Rank.ChannelAdmin ? cid : -1;
+            if (online != null) { online.Rank = rec.Rank; online.AdminChannelId = rec.AdminChannelId; Evict(online); }
+            Console.WriteLine($"Ranga {rank} dla {rec.Nick} (nadał: {u.Nick}), zapisana na stałe");
+            break;
+        case Wire.ActBan:
+            if (rec.Rank == Rank.Admin) { Err(u, "CannotBanAdmin"); return; }
+            rec.Banned = true;
+            Console.WriteLine($"Ban: {rec.Nick} (zbanował: {u.Nick})");
+            if (online != null) { Err(online, "Banned"); online.Kicked = true; online.DisconnectAt = Environment.TickCount64 + 600; }
+            break;
+        case Wire.ActUnban:
+            rec.Banned = false;
+            Console.WriteLine($"Odbanowano: {rec.Nick} (przez: {u.Nick})");
+            break;
+        case Wire.ActForget:
+            if (online != null) { Err(u, "ClientOnline"); return; }
+            clients.Remove(rec.Key);
+            Console.WriteLine($"Usunięto z rejestru: {rec.Nick} (przez: {u.Nick})");
+            break;
+        case Wire.ActKick:
+            if (online == null) return;
+            Err(online, "KickedFromServer", u.Nick);
+            online.Kicked = true;
+            online.DisconnectAt = Environment.TickCount64 + 600;   // chwila, żeby komunikat dotarł
+            break;
+        default: return;
+    }
+    SaveClients();
+    Broadcast();   // odświeża też listę klientów adminów
+}
+
+void PruneClients()
+{
+    long limit = NowUnix() - 90L * 86400;   // nieaktywni od 90 dni, bez rangi i bez bana
+    var old = clients.Where(kv => kv.Value.Rank == Rank.User && !kv.Value.Banned && kv.Value.LastSeen < limit).Select(kv => kv.Key).ToList();
+    foreach (var k in old) clients.Remove(k);
+    if (old.Count > 0) { SaveClients(); Console.WriteLine($"Usunięto z rejestru {old.Count} nieaktywnych klientów (ponad 90 dni)."); }
+}
+
+void Fail(User u)
+{
+    if (++u.Fails >= 5) { Console.WriteLine($"Zbyt wiele błędnych haseł: {u.Peer.Address}"); u.Peer.Disconnect(); }
+}
+
+void Transmit(User u, byte[] inner)
+{
+    if (u.Ctl == null) return;
+    var o = new NetDataWriter();
+    o.Put((byte)Pkt.Secure);
+    o.Put(Crypto.Seal(u.Ctl, inner));
+    u.Peer.Send(o, DeliveryMethod.ReliableOrdered);
+}
+
+void Send(User u, Action<NetDataWriter> build)
+{
+    var inner = new NetDataWriter();
+    build(inner);
+    Transmit(u, inner.CopyData());
+}
+
+void Broadcast()
+{
+    var chs = channels.Select(c => new ChannelInfo(c.Id, c.Name, c.Color, c.HasPw, (byte)c.Access)).ToList();
+    var us = users.Values.Where(x => x.LoggedIn).Select(x => new UserInfo(x.Peer.Id, x.Nick, x.ChannelId, x.Rank, x.AdminChannelId, x.Avatar, x.Afk)).ToList();
+    var inner = new NetDataWriter();
+    Wire.WriteState(inner, chs, us, cfg.ChannelsTitle, cfg.MaxUsers, serverVersion);
+    var bytes = inner.CopyData();
+    var gw = new NetDataWriter();
+    Wire.WriteGames(gw, users.Values.Where(x => x.LoggedIn && x.Game.Length > 0).Select(x => (x.Peer.Id, x.Game)).ToList());
+    var gbytes = gw.CopyData();
+    foreach (var o in users.Values.Where(x => x.LoggedIn)) { Transmit(o, bytes); Transmit(o, gbytes); }
+    PushClients();
+}
+
+List<ChannelData> LoadChannels()
+{
+    if (File.Exists(chPath))
+    {
+        var l = JsonSerializer.Deserialize<List<ChannelData>>(File.ReadAllText(chPath));
+        if (l is { Count: > 0 } && l.Any(c => c.Id == LobbyId)) return l;
+    }
+    var def = new List<ChannelData>
+    {
+        new() { Id = 1, Name = "Lobby", Color = "#3DDC57" }, new() { Id = 2, Name = "Gaming", Color = "#3B82F6" },
+        new() { Id = 3, Name = "Rozmowy", Color = "#A855F7" }, new() { Id = 4, Name = "AFK", Color = "#F5C518" }
+    };
+    File.WriteAllText(chPath, JsonSerializer.Serialize(def, json));
+    return def;
+}
+
+Dictionary<string, ClientRecord> LoadClients()
+{
+    var result = new Dictionary<string, ClientRecord>();
+    try
+    {
+        if (File.Exists(clientsPath))
+        {
+            var list = JsonSerializer.Deserialize<List<ClientRecord>>(File.ReadAllText(clientsPath)) ?? new();
+            foreach (var r in list.Where(x => !string.IsNullOrEmpty(x.Key))) result.TryAdd(r.Key, r);
+        }
+        else if (File.Exists(ranksPath))   // migracja ze starego ranks.json
+        {
+            var old = JsonSerializer.Deserialize<Dictionary<string, RankRecord>>(File.ReadAllText(ranksPath)) ?? new();
+            long now = NowUnix();
+            foreach (var (key, rr) in old)
+                result[key] = new ClientRecord { Key = key, Nick = rr.Nick, Rank = rr.Rank, AdminChannelId = rr.AdminChannelId, FirstSeen = now, LastSeen = now };
+            Console.WriteLine($"Zaimportowano {old.Count} rang z {ranksPath} do {clientsPath}.");
+        }
+    }
+    catch (Exception ex) { Console.WriteLine($"Nie można odczytać rejestru klientów: {ex.Message}"); }
+    int next = result.Count == 0 ? 1 : Math.Max(1, result.Values.Max(r => r.Id) + 1);
+    var seen = new HashSet<int>();
+    foreach (var r in result.Values)
+        if (r.Id <= 0 || !seen.Add(r.Id)) { r.Id = next++; seen.Add(r.Id); }
+    try { File.WriteAllText(clientsPath, JsonSerializer.Serialize(result.Values.OrderBy(r => r.Id).ToList(), json)); } catch { }
+    return result;
+}
+
+void SaveClients()
+{
+    try { File.WriteAllText(clientsPath, JsonSerializer.Serialize(clients.Values.OrderBy(r => r.Id).ToList(), json)); }
+    catch (Exception ex) { Console.WriteLine($"Nie można zapisać {clientsPath}: {ex.Message}"); }
+}
+
+void SaveChannels() => File.WriteAllText(chPath, JsonSerializer.Serialize(channels, json));
+void SaveConfig() => File.WriteAllText(cfgPath, JsonSerializer.Serialize(cfg, json));
+
+// ---------- start ----------
+if (cfg.AdminPassword == DefaultAdminPwd)
+    Console.WriteLine("UWAGA: AdminPassword w config.json ma wartość domyślną. Logowanie admina jest zablokowane do czasu jej zmiany.");
+server.Start(cfg.Port);
+Console.WriteLine($"Serwer działa na UDP {cfg.Port} (max {cfg.MaxUsers} osób, hasło serwera: {(cfg.ServerPasswordEnabled ? "TAK" : "nie")}). Ctrl+C aby zakończyć.");
+
+// Radio w tle: wczytanie listy stacji z playlisty (m3u/pls) i odczyt "RDS" bieżącej stacji (co ok. 15 s, tylko gdy ktoś jest na serwerze).
+// Wyniki odbiera główna pętla (słownik użytkowników nie jest wielowątkowy).
+_ = Task.Run(async () =>
+{
+    string listUrl = ""; List<RadioMeta.Station>? stations = null; var listAt = DateTime.MinValue;
+    string streamFor = ""; string? stream = null; string lastRadioLog = "";
+    while (true)
+    {
+        string url = cfg.RadioUrl ?? ""; int idx = cfg.RadioIndex; bool failed = false;
+        try
+        {
+            if (url.Length == 0) { stations = null; listUrl = ""; lock (radioLock) radioPending = ("", 0, "", ""); }
+            else if (users.Count > 0)
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                if (stations == null || url != listUrl || DateTime.UtcNow - listAt > TimeSpan.FromMinutes(10))
+                {
+                    stations = await RadioMeta.ReadStationsAsync(url, cts.Token); listUrl = url; listAt = DateTime.UtcNow; streamFor = "";
+                    lock (radioLock) radioListPending = (url, stations);
+                }
+                if (stations.Count > 0)
+                {
+                    int i = Math.Clamp(idx, 0, stations.Count - 1);
+                    var st = stations[i];
+                    if (stream == null || streamFor != st.Url) { stream = await RadioMeta.ResolveStreamUrlAsync(st.Url, cts.Token); streamFor = st.Url; }
+                    if (stream != null)
+                    {
+                        var nowPlaying = await RadioMeta.ReadNowAsync(stream, cts.Token);
+                        lock (radioLock) radioPending = (url, i, nowPlaying.Station, nowPlaying.Title);
+                        string line = $"Radio (RDS) [{i + 1}/{stations.Count}]: stacja='{nowPlaying.Station}', tytuł='{nowPlaying.Title}' [{nowPlaying.Note}]";
+                        if (line != lastRadioLog) { Console.WriteLine(line); lastRadioLog = line; }   // do logu tylko przy zmianie
+                    }
+                }
+            }
+        }
+        catch (Exception ex)   // błąd sieci: następna próba z ponownym wczytaniem
+        {
+            failed = true; stations = null; stream = null; streamFor = "";
+            string line = $"Radio: błąd odczytu: {ex.GetType().Name}: {ex.Message}";
+            if (line != lastRadioLog) { Console.WriteLine(line); lastRadioLog = line; }
+        }
+        // czekanie: krótko, gdy lista stacji jest jeszcze nieznana; przerywane zmianą adresu lub stacji
+        int wait = failed ? 10 : (url.Length > 0 && stations == null) || users.Count == 0 ? 2 : 15;
+        for (int i = 0; i < wait && (cfg.RadioUrl ?? "") == url && cfg.RadioIndex == idx; i++) await Task.Delay(1000);
+    }
+});
+
+bool running = true;
+Console.CancelKeyPress += (_, e) => { e.Cancel = true; running = false; };
+AppDomain.CurrentDomain.ProcessExit += (_, _) => running = false;
+
+long lastCheck = 0, lastStats = 0;
+while (running)
+{
+    server.PollEvents();
+    long now = Environment.TickCount64;
+    if (now - lastCheck > 250)
+    {
+        lastCheck = now;
+        if (now - lastStats > 3000) { lastStats = now; BroadcastStats(); }
+        (string Url, List<RadioMeta.Station> List)? lp;
+        (string Url, int Index, string Station, string Title)? rp;
+        lock (radioLock) { lp = radioListPending; radioListPending = null; rp = radioPending; radioPending = null; }
+        if (lp is { } l1 && l1.Url == (cfg.RadioUrl ?? ""))   // wczytano listę stacji: rozsyłamy adres do odtwarzania i konfigurację
+        {
+            bool same = radioListUrl == l1.Url && radioList.Select(x => x.Url).SequenceEqual(l1.List.Select(x => x.Url));
+            radioList = l1.List; radioListUrl = l1.Url;
+            cfg.RadioIndex = RadioIdx();
+            if (!same) foreach (var o in users.Values.Where(x => x.LoggedIn).ToList()) SendRadio(o);
+        }
+        if (rp is { } r1 && r1.Url == cfg.RadioUrl && r1.Index == RadioIdx() && (r1.Station != radioStation || r1.Title != radioTitle))
+        {
+            radioStation = r1.Station; radioTitle = r1.Title;
+            foreach (var o in users.Values.Where(x => x.LoggedIn).ToList()) SendRadioNow(o);
+        }
+        // rozłączamy połączenia, które nie zalogowały się w 10 s
+        foreach (var u in users.Values.ToList())
+        {
+            if (!u.LoggedIn && now - u.Since > 10000) u.Peer.Disconnect();
+            else if (u.DisconnectAt != 0 && now >= u.DisconnectAt) { u.DisconnectAt = 0; u.Peer.Disconnect(); }
+        }
+    }
+    Thread.Sleep(1);
+}
+server.Stop();
+
+class User(NetPeer peer)
+{
+    public NetPeer Peer { get; } = peer;
+    public AesGcm? Ctl { get; set; }
+    public string Nick { get; set; } = "";
+    public string? Key { get; set; }          // SHA-256 z ClientId (stała tożsamość klienta)
+    public ClientRecord? Rec { get; set; }    // wpis w rejestrze klientów (null, gdy klient nie ma ClientId)
+    public long DisconnectAt { get; set; }    // 0 = brak; inaczej moment (TickCount64), po którym rozłączamy
+    public bool Kicked { get; set; }          // rozłączany przez admina (wyrzucenie lub ban)
+    public bool WatchLog { get; set; }        // Admin ma otwarty dziennik
+    public bool Watch { get; set; }           // Admin ma otwartą stronę „Klienci"
+    public bool LoggedIn { get; set; }
+    public long LoginTick { get; set; }       // moment zalogowania (TickCount64): do czasu online
+    public Rank Rank { get; set; } = Rank.User;
+    public int AdminChannelId { get; set; } = -1;
+    public byte Avatar { get; set; }
+    public bool Afk { get; set; }             // klient bezczynny od 2 minut
+    public byte[]? AvatarImg { get; set; }    // własny awatar (spakowany), tylko w pamięci
+    public long AvatarAt { get; set; }
+    public string Game { get; set; } = "";    // gra z listy klienta (pusta = nie gra); tylko w pamięci
+    public int CallWith { get; set; } = -1;   // ID rozmówcy w trwającej rozmowie prywatnej
+    public int IncomingFrom { get; set; } = -1;
+    public int OutgoingTo { get; set; } = -1;
+    public int ChannelId { get; set; }
+    public int Fails { get; set; }
+    public long Since { get; } = Environment.TickCount64;
+}
+
+class RoleDef
+{
+    public byte Id { get; set; }
+    public string Name { get; set; } = "";
+    public string Color { get; set; } = "#3B82F6";
+    public int Perms { get; set; }
+}
+
+class RankRecord
+{
+    public string Nick { get; set; } = "";   // tylko dla czytelności pliku
+    public Rank Rank { get; set; }
+    public int AdminChannelId { get; set; } = -1;
+}
+
+class ClientRecord
+{
+    public int Id { get; set; }                       // numer wpisu w rejestrze (używany w poleceniach admina)
+    public string Key { get; set; } = "";             // SHA-256 z ClientId
+    public string Nick { get; set; } = "";            // ostatni znany nick
+    public Rank Rank { get; set; }
+    public int AdminChannelId { get; set; } = -1;
+    public bool Banned { get; set; }
+    public long FirstSeen { get; set; }               // czas uniksowy (s)
+    public long LastSeen { get; set; }
+}
+
+class ChannelData
+{
+    public int Id { get; set; }
+    public string Name { get; set; } = "";
+    public string Color { get; set; } = "#3B82F6";
+    public int Access { get; set; } = 7;      // maska rang uprawnionych do wejścia (bit = id rangi: 1 User, 2 Channel Admin, 4 Admin, 8..128 własne)
+    public string? Salt { get; set; }
+    public string? Hash { get; set; }
+    [JsonIgnore] public bool HasPw => Hash != null;
+
+    public void SetPassword(string? pwd)
+    {
+        if (string.IsNullOrEmpty(pwd)) { Salt = null; Hash = null; return; }
+        var s = RandomNumberGenerator.GetBytes(16);
+        Salt = Convert.ToBase64String(s);
+        Hash = Convert.ToBase64String(Pw.Hash(pwd, s));
+    }
+
+    public bool Check(string pwd) =>
+        Hash == null || Salt == null ||
+        CryptographicOperations.FixedTimeEquals(Pw.Hash(pwd, Convert.FromBase64String(Salt)), Convert.FromBase64String(Hash));
+}
+
+static class Pw
+{
+    public static byte[] Hash(string pwd, byte[] salt) =>
+        Rfc2898DeriveBytes.Pbkdf2(pwd, salt, 20000, HashAlgorithmName.SHA256, 32);
+
+    public static string KeyOf(string clientId) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("voxly-client:" + clientId)));
+
+    public static bool Same(string a, string b) =>
+        CryptographicOperations.FixedTimeEquals(
+            SHA256.HashData(Encoding.UTF8.GetBytes(a)), SHA256.HashData(Encoding.UTF8.GetBytes(b)));
+}
+
+class Config
+{
+    public int Port { get; set; } = 9050;
+    public string AdminPassword { get; set; } = "ZMIEN-MNIE-haslo-admina";
+    public int MaxUsers { get; set; } = 30;
+    public bool PublicUserList { get; set; } = true;     // pokazuj nicki osób online na liście serwerów w kliencie (przed wejściem; ukryte, gdy serwer ma hasło)
+    public bool ServerPasswordEnabled { get; set; } = false;
+    public string ServerPassword { get; set; } = "";
+    public int RadioIndex { get; set; } = 0;           // numer stacji z playlisty (m3u/pls), ustawiany przez admina kółkiem nad RDS
+    public int RadioChannelId { get; set; } = 1;       // kanał, na którym gra radio (domyślnie Lobby)
+    public string RadioUrl { get; set; } = "";       // adres radia (strumień albo playlista .m3u/.pls) grającego klientom w Lobby; pusty = wyłączone
+    public string ChannelsTitle { get; set; } = "";   // własna nazwa listy kanałów (pusta = domyślna); ustawia Admin w kliencie
+}
