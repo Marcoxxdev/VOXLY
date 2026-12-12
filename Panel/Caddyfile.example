@@ -1,0 +1,17 @@
+# Przykład: hosting strony panelu Voxly przez Caddy (certyfikat HTTPS sam).
+# Skopiuj index.html, app.js, style.css, favicon.svg do /var/www/voxly-panel
+panel.example.com {
+    root * /var/www/voxly-panel
+    file_server
+    header {
+        Content-Security-Policy "default-src 'self'; connect-src *; img-src 'self' data:; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        X-Content-Type-Options nosniff
+        X-Frame-Options DENY
+        Referrer-Policy no-referrer
+    }
+}
+
+# Reverse proxy do panelu SERWERA Voxly (np. voxly1.example.com -> panel serwera na 127.0.0.1:8080):
+# voxly1.example.com {
+#     reverse_proxy 127.0.0.1:8080
+# }
