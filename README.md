@@ -28,6 +28,7 @@ Autor: **Marcoxxdev**.
 - **Przeciąganie kanałów myszą** (kolejność zapisuje się na serwerze).
 - Zielona obwódka przy osobie, która mówi, czat tekstowy kanału, lista użytkowników.
 - **Push-to-talk** pod klawiszem **lub przyciskiem myszy** (środkowy, boczne), działa też, gdy okno jest w tle. Alternatywnie wykrywanie głosu.
+- **Skróty wyciszania** (*Ustawienia → Skróty wyciszania*): osobny klawisz lub przycisk myszy dla mikrofonu i dla głośników, działa też w tle. Każdy użytkownik ustawia je u siebie.
 - Wybór mikrofonu i głośników, głośność, wyciszenie mikrofonu / dźwięku, pomiar opóźnienia.
 - **Przetwarzanie dźwięku z mikrofonu** (*Ustawienia → Przetwarzanie dźwięku z mikrofonu*, jak w TeamSpeaku, wszystko działa lokalnie i od razu, bez ponownego łączenia):
   - **Usuń szumy w tle:** odejmowanie widmowe z filtrem Wienera; program uczy się poziomu szumu w przerwach między słowami (w testach na sygnale z szumem ok. 14 dB mniej szumu w ciszy przy zachowanej mowie).

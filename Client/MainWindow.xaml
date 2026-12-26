@@ -431,6 +431,11 @@
               <RadioButton x:Name="RbPtt" Content="{local:Tr mode_ptt}" Checked="Mode_Changed" Margin="0,2,0,8"/>
               <Button x:Name="BtnPttKey" Content="Klawisz: V" HorizontalAlignment="Left" Background="{DynamicResource CardHead}" Click="PttKey_Click" Margin="0,0,0,2"/>
               <TextBlock Text="{local:Tr ptt_hint}" FontSize="12" Foreground="{DynamicResource Muted}" Margin="0,0,0,14"/>
+              <TextBlock Text="{local:Tr hk_title}" Margin="0,0,0,4"/>
+              <Button x:Name="BtnMicKey" HorizontalAlignment="Left" Background="{DynamicResource CardHead}" Click="MicKey_Click" Margin="0,0,0,6"/>
+              <Button x:Name="BtnSpkKey" HorizontalAlignment="Left" Background="{DynamicResource CardHead}" Click="SpkKey_Click" Margin="0,0,0,2"/>
+              <TextBlock x:Name="TxtKeyStatus" Text="{local:Tr hk_taken}" Visibility="Collapsed" FontSize="12" Foreground="#F5A623" TextWrapping="Wrap"/>
+              <TextBlock Text="{local:Tr hk_hint}" FontSize="12" Foreground="{DynamicResource Muted}" TextWrapping="Wrap" Margin="0,0,0,14"/>
               <TextBlock Text="{local:Tr sensitivity}" Margin="0,0,0,6"/>
               <ProgressBar x:Name="MicBar" Minimum="0" Maximum="1" Height="8" Foreground="{StaticResource Green}" Background="{DynamicResource Card}" BorderThickness="0"/>
               <Slider x:Name="SldThreshold" Minimum="0" Maximum="1" ValueChanged="Threshold_Changed" Margin="0,4,0,10"/>

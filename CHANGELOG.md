@@ -2,6 +2,10 @@
 
 Format: najnowsza wersja na górze. Sekcje: **Dodano**, **Zmieniono**, **Usunięto**, **Naprawiono**.
 
+## [2.8.4]
+
+- **Skróty wyciszania:** osobny klawisz lub środkowy/boczny przycisk myszy dla mikrofonu i dla głośników (*Ustawienia → Skróty wyciszania*). Działają także, gdy okno jest w tle. Każdy użytkownik ustawia je u siebie (`settings.json`), domyślnie nie są przypisane. Serwer działa jak w 2.8.3.
+
 ## [2.8.3]
 
 ### Dodano

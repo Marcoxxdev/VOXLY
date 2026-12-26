@@ -28,7 +28,7 @@ public partial class MainWindow : Window
     readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(100) };
     readonly DispatcherTimer _retryTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     bool _loading = true;
-    bool _capturing;
+    string _capture = "";   // który skrót czeka na klawisz: "ptt", "mic", "spk" albo "" (żaden)
     // automatyczne ponowne łączenie
     bool _wasConnected, _reconnecting, _trying, _syncLang;
     int _attempt, _countdown, _port = 9050;
@@ -103,7 +103,9 @@ public partial class MainWindow : Window
         SldRadioVol.Value = Math.Clamp(_s.RadioVolume, 0, 100); LblRadioVol.Text = _s.RadioVolume + " %";
         SldRadioBar.Value = Math.Clamp(_s.RadioVolume, 0, 100); LblRadioBar.Text = Loc.T("vol_radio", _s.RadioVolume);
         RbPtt.IsChecked = _s.Mode == "PTT"; RbVad.IsChecked = _s.Mode != "PTT";
-        BtnPttKey.Content = Loc.T("ptt_key", KeyName());
+        RefreshKeyButtons();
+        _keyTimer.Tick += (_, _) => PollMuteKeys();
+        _keyTimer.Start();
         SldThreshold.Value = _s.Threshold; SldVolume.Value = Math.Clamp(_s.Volume, 0, 2); UpdateVolLabel();
         ChkNoise.IsChecked = _s.NoiseSuppression; ChkAec.IsChecked = _s.EchoCancellation; ChkEchoRed.IsChecked = _s.EchoReduction;
         CmbEchoRed.SelectedIndex = _s.EchoReductionDb >= 18 ? 2 : _s.EchoReductionDb >= 12 ? 1 : 0;
@@ -241,7 +243,7 @@ public partial class MainWindow : Window
         if (_update != null && !_updating) ShowUpdateBanner();
         UpdateLoopButton();
         FillDevices();
-        BtnPttKey.Content = _capturing ? Loc.T("ptt_press") : Loc.T("ptt_key", KeyName());
+        RefreshKeyButtons();
         BtnConnect.Content = Loc.T(BtnConnect.IsEnabled ? "connect" : "connecting");
         UpdateMuteButtons();
         RefreshRankUi();
@@ -2081,13 +2083,76 @@ public partial class MainWindow : Window
     }
 
     // ---------- ustawienia ----------
-    string KeyName() => _s.PttKey switch
+    static string KeyName(int key) => key switch
     {
+        0 => Loc.T("key_none"),
         0x04 => Loc.T("key_mid"),
         0x05 => Loc.T("key_x1"),
         0x06 => Loc.T("key_x2"),
         var vk => KeyInterop.KeyFromVirtualKey(vk).ToString()
     };
+
+    // ---------- skróty wyciszania (działają też, gdy okno jest w tle) ----------
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+
+    readonly DispatcherTimer _keyTimer = new() { Interval = TimeSpan.FromMilliseconds(30) };
+    bool _micKeyDown, _spkKeyDown;   // poprzedni stan: przełączamy raz na naciśnięcie, nie przez cały czas trzymania
+
+    static bool IsDown(int vk) => vk != 0 && (GetAsyncKeyState(vk) & 0x8000) != 0;
+
+    void PollMuteKeys()
+    {
+        bool mic = IsDown(_s.MicKey), spk = IsDown(_s.SpeakerKey);
+        bool micPressed = mic && !_micKeyDown, spkPressed = spk && !_spkKeyDown;
+        _micKeyDown = mic; _spkKeyDown = spk;
+        if (_capture.Length > 0 || !_e.IsConnected) return;
+        // pisanie na czacie w Voxly nie przełącza wyciszenia
+        if (Application.Current.Windows.OfType<Window>().Any(w => w.IsActive) &&
+            Keyboard.FocusedElement is System.Windows.Controls.Primitives.TextBoxBase or PasswordBox) return;
+        if (micPressed) Mic_Click(this, new RoutedEventArgs());
+        if (spkPressed) Deaf_Click(this, new RoutedEventArgs());
+    }
+
+    void RefreshKeyButtons()
+    {
+        BtnPttKey.Content = _capture == "ptt" ? Loc.T("ptt_press") : Loc.T("ptt_key", KeyName(_s.PttKey));
+        BtnMicKey.Content = _capture == "mic" ? Loc.T("hk_press") : Loc.T("hk_mic", KeyName(_s.MicKey));
+        BtnSpkKey.Content = _capture == "spk" ? Loc.T("hk_press") : Loc.T("hk_spk", KeyName(_s.SpeakerKey));
+    }
+
+    void StartCapture(string target)
+    {
+        _capture = target;
+        TxtKeyStatus.Visibility = Visibility.Collapsed;
+        RefreshKeyButtons();
+    }
+
+    /// <summary>Przypisuje klawisz; jeden klawisz może mieć tylko jedną funkcję.</summary>
+    void AssignKey(int vk)
+    {
+        string target = _capture;
+        _capture = "";
+        if (target == "ptt")
+        {
+            _s.PttKey = vk;
+            if (_s.MicKey == vk) _s.MicKey = 0;
+            if (_s.SpeakerKey == vk) _s.SpeakerKey = 0;
+        }
+        else if (vk != 0 && vk == _s.PttKey) TxtKeyStatus.Visibility = Visibility.Visible;
+        else if (target == "mic")
+        {
+            _s.MicKey = vk;
+            if (_s.SpeakerKey == vk) _s.SpeakerKey = 0;
+        }
+        else
+        {
+            _s.SpeakerKey = vk;
+            if (_s.MicKey == vk) _s.MicKey = 0;
+        }
+        _micKeyDown = _spkKeyDown = true;   // klawisz jest jeszcze wciśnięty, nie traktuj tego jako użycia skrótu
+        _s.Save();
+        RefreshKeyButtons();
+    }
 
     void Mic_Changed(object sender, SelectionChangedEventArgs e)
     {
@@ -2110,26 +2175,24 @@ public partial class MainWindow : Window
         _s.Save();
     }
 
-    void PttKey_Click(object sender, RoutedEventArgs e)
-    {
-        _capturing = true;
-        BtnPttKey.Content = Loc.T("ptt_press");
-    }
+    void PttKey_Click(object sender, RoutedEventArgs e) => StartCapture("ptt");
+    void MicKey_Click(object sender, RoutedEventArgs e) => StartCapture("mic");
+    void SpkKey_Click(object sender, RoutedEventArgs e) => StartCapture("spk");
 
     void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {
-        if (!_capturing) return;
+        if (_capture.Length == 0) return;
         var key = e.Key == Key.System ? e.SystemKey : e.Key;
         e.Handled = true;
-        _capturing = false;
-        if (key != Key.Escape) { _s.PttKey = KeyInterop.VirtualKeyFromKey(key); _s.Save(); }
-        BtnPttKey.Content = Loc.T("ptt_key", KeyName());
+        if (key == Key.Escape) { _capture = ""; RefreshKeyButtons(); }
+        else if (_capture != "ptt" && key is Key.Delete or Key.Back) AssignKey(0);   // usunięcie skrótu
+        else AssignKey(KeyInterop.VirtualKeyFromKey(key));
     }
 
-    // push-to-talk pod przyciskiem myszy (lewy i prawy pomijamy, żeby nie blokować klikania)
+    // przyciski myszy (lewy i prawy pomijamy, żeby nie blokować klikania)
     void Window_PreviewMouseDown(object sender, MouseButtonEventArgs e)
     {
-        if (!_capturing) return;
+        if (_capture.Length == 0) return;
         int vk = e.ChangedButton switch
         {
             MouseButton.Middle => 0x04,
@@ -2139,9 +2202,7 @@ public partial class MainWindow : Window
         };
         if (vk == 0) return;
         e.Handled = true;
-        _capturing = false;
-        _s.PttKey = vk; _s.Save();
-        BtnPttKey.Content = Loc.T("ptt_key", KeyName());
+        AssignKey(vk);
     }
 
     // usuwanie szumów / kasowanie echa / redukcja echa (zmiany działają od razu, bez ponownego łączenia)

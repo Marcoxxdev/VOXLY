@@ -4,7 +4,7 @@
 ; Kompilowany przez build-all.bat. Klient jest "self-contained" (zawiera srodowisko .NET),
 ; instalator dodatkowo pobiera i instaluje Microsoft Visual C++ Runtime, jesli go brakuje.
 #ifndef AppVersion
-  #define AppVersion "2.8.3"
+  #define AppVersion "2.8.4"
 #endif
 [Setup]
 AppId={{B7C1F0A2-5D3E-4E8A-9C11-6A2F3D9E7B40}

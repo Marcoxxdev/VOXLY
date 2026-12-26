@@ -9,7 +9,7 @@
     <Product>VOXLY Server</Product>
     <Authors>Marcoxxdev</Authors>
     <Company>Marcoxxdev</Company>
-    <Version>2.8.3</Version>
+    <Version>2.8.4</Version>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="LiteNetLib" Version="1.2.0" />

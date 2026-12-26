@@ -13,6 +13,8 @@ public class AppSettings
     public string SpeakerDevice { get; set; } = "";
     public string Mode { get; set; } = "VAD";      // "VAD" albo "PTT"
     public int PttKey { get; set; } = 0x56;         // kod klawisza Windows (domyślnie V)
+    public int MicKey { get; set; }                 // skrót: wycisz/włącz mikrofon (0 = brak)
+    public int SpeakerKey { get; set; }             // skrót: wycisz/włącz dźwięk (0 = brak)
     public double Threshold { get; set; } = 0.35;   // 0..1 (skala dB, patrz VoiceEngine)
     public double Volume { get; set; } = 1.0;
     public bool ShowUserStats { get; set; } = true;      // ping i czas online przy nickach
@@ -88,7 +90,7 @@ public class AppSettings
             var copy = Remember ? this : new AppSettings
             {
                 Remember = false, MicDevice = MicDevice, SpeakerDevice = SpeakerDevice,
-                Mode = Mode, PttKey = PttKey, Threshold = Threshold, Volume = Volume,
+                Mode = Mode, PttKey = PttKey, MicKey = MicKey, SpeakerKey = SpeakerKey, Threshold = Threshold, Volume = Volume,
                 ShowGame = ShowGame, ShowUserStats = ShowUserStats, NoiseSuppression = NoiseSuppression, EchoCancellation = EchoCancellation,
                 EchoReduction = EchoReduction, EchoReductionDb = EchoReductionDb,
                 Avatar = Avatar, CustomAvatar = CustomAvatar, Language = Language, AutoReconnect = AutoReconnect, ClientId = ClientId,

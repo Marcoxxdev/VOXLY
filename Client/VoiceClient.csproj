@@ -12,7 +12,7 @@
     <ApplicationIcon>Assets\voxly.ico</ApplicationIcon>
     <Authors>Marcoxxdev</Authors>
     <Company>Marcoxxdev</Company>
-    <Version>2.8.3</Version>
+    <Version>2.8.4</Version>
     <NoWarn>CS0618</NoWarn>
   </PropertyGroup>
   <ItemGroup>
